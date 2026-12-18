@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>演示政务服务平台 - 法人空间</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="site-header topbar">
+  <div class="brand">
+    <div class="brand-mark">演示</div>
+    <div>
+      <div class="brand-sub">全国一体化在线政务服务平台（演示）</div>
+      <div class="brand-title">演示政务服务平台</div>
+    </div>
+  </div>
+  <div class="header-links"><a href="#">国家政务服务平台</a> | <a href="#">演示药品监管机构</a></div>
+</div>
+<div class="nav-bar">
+  <a href="home.html">首页</a><a href="#">法人服务</a><a href="#">行政权力</a><a href="#">公共服务</a><a href="#">其他服务</a><a href="#">联系我们</a>
+  <div class="spacer"></div><div class="right">法人空间</div>
+</div>
+
+<div class="space-banner">
+  <div>
+    <div class="avatar">👤</div>
+    <div>
+      <div class="who">**琳 <span class="pill">账号设置</span> <span class="pill">注销登录</span></div>
+      <div class="account">MAK3MUA7JL</div>
+    </div>
+  </div>
+  <div class="corp">
+    <div>关联法人：<b>演示生物科技有限公司</b></div>
+    <div>是否核验：<b>已核验</b></div>
+  </div>
+</div>
+
+<div class="notice-red">🔊 通知　国家局批准的药品注册证书、补充申请通知书、药品再注册申请通知书、临床试验通知</div>
+<div class="tabs">
+  <div>我的办件</div><div class="active">我的绑定</div><div>我的证照</div><div>我的评价</div><div>我的互动</div><div>我的关注</div><div>我的预约</div><div>我的收藏</div><div>我的消息</div>
+</div>
+<div style="margin:10px 36px;color:#666">当前登录的账号被授权的系统如下（点击系统名称可进行单点登录）：</div>
+<div class="system-grid">
+  <div class="system-item"><span><b>🔗</b><a href="#">接收站</a></span><button class="green">不可解除</button></div>
+  <div class="system-item"><span><b>🔗</b><a href="#">化妆品注册和备案检验信息演示系统</a></span><button class="green">授权绑定</button></div>
+  <div class="system-item"><span><b>🔗</b><a href="#">化物品注册备案信息服务平台</a></span><button class="green">授权绑定</button></div>
+  <div class="system-item"><span><b>🔗</b><a href="#">审评中心申请人之窗</a></span><button class="green">授权绑定</button></div>
+  <div class="system-item"><span><b>🔗</b><a href="list.html">化妆品检验申报演示系统</a></span><button class="green">授权绑定</button></div>
+  <div class="system-item"><span><b>🔗</b><a href="#">网上预约系统</a></span><button class="green">授权绑定</button></div>
+  <div class="system-item"><span><b>🔗</b><a href="#">新版本网上选送系统</a></span><button class="green">授权绑定</button></div>
+  <div class="system-item"><span><b>🔗</b><a href="#">医疗器械分类界定信息系统</a></span><button class="green">授权绑定</button></div>
+  <div class="system-item"><span><b>🔗</b><a href="#">药品和医疗器械临床试验机构备案管理系统</a></span><button class="green">授权绑定</button></div>
+  <div class="system-item"><span><b>🔗</b><a href="#">医疗器械生产企业监管信息系统</a></span><button class="green">授权绑定</button></div>
+</div>
+<script>
+if (localStorage.getItem('demo_logged') !== '1') location.href = 'login.html';
+function logout() { localStorage.removeItem('demo_logged'); location.href = 'login.html'; }
+</script>
+</body>
+</html>

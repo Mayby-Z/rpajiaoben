@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>菜单框架 - 演示</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body style="background:#eaf3ff">
+<div class="sidebar-frame">
+  <div>◈ 流程管理</div>
+  <div id="enterpriseMenu">◈ 企业业务办理</div>
+  <div id="cosmeticsMenu"><span>化妆品检验</span></div>
+  <div>◈ 报告要复核</div>
+  <div>◈ 报告变更</div>
+  <div>◈ 公共查询</div>
+</div>
+<script>
+function enterModule() {
+  parent.document.getElementById('mainframe').src = 'list.html';
+}
+document.getElementById('cosmeticsMenu').addEventListener('click', enterModule);
+document.getElementById('enterpriseMenu').addEventListener('click', enterModule);
+</script>
+</body>
+</html>

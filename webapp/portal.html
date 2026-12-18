@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>化妆品检验申报演示系统</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="system-header topbar">
+  <div class="title">演示药品监督管理局　化妆品注册和备案检验信息管理系统</div>
+  <div class="meta">企业业务办理 —— 化妆品检验<br>今天是：2026-12-14　星期一</div>
+</div>
+<div class="frame-layout">
+  <iframe id="menuFrame" name="menu" src="menu.html?frame=show_menu_tree.jsp"></iframe>
+  <iframe id="mainframe" name="mainframe" src="list.html"></iframe>
+</div>
+<script>
+if (localStorage.getItem('demo_logged') !== '1') location.href = 'login.html';
+</script>
+</body>
+</html>

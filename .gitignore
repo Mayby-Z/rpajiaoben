@@ -1,0 +1,51 @@
+# ===== Python 缓存与编译产物 =====
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+*.egg-link
+
+# ===== 虚拟环境 =====
+.venv/
+venv/
+env/
+ENV/
+
+# ===== PyInstaller 打包产物 =====
+build/
+dist/
+*.manifest
+
+# ===== 程序运行时生成的输出 =====
+output/
+screenshots/
+logs/
+order_json/
+*.log
+*.tmp
+*.bak
+~$*
+
+# ===== 浏览器自动化临时资料（若生成在项目内） =====
+playwright-report/
+test-results/
+RPA脚本-browser-*/
+chrome-profile/
+
+# ===== IDE / 系统文件 =====
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 本地敏感或个人配置（模板文件保留在仓库） =====
+config/*.local.json
+config/local.secret.json

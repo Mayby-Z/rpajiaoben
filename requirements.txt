@@ -1,0 +1,5 @@
+PyQt6>=6.6
+playwright>=1.44
+openpyxl>=3.1
+xlrd>=2.0.1
+reportlab>=4.0
