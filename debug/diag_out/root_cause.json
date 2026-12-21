@@ -1,0 +1,26 @@
+{
+  "create": {
+    "createProcess": "function createProcess(id) {\r\n\ttop.createProcess(id, undefined, \"您确定要【检验申请】吗？\");\r\n}",
+    "tokenInputs": [],
+    "hasJQ": true
+  },
+  "scripts": [
+    {
+      "src": "https://jyxt.nmpa.gov.cn:9443/jyxt/itownet/_static/js/_hzp_jy/hzpEnterpriseApplylist.js?v=1797581643416",
+      "snippet": "5' style='font-size: 12px;color:#ff0000;'><td colSpan='9' align='center' >未检索到相关数据</td></tr>\";\r\n\t}\r\n\tjQuery(\"#itownetTbody\").html(insetViewData);\r\n}\r\nfunction createProcess(id) {\r\n\ttop.createProcess(id, undefined, \"您确定要【检验申请】吗？\");\r\n}\r\nfunction toWorkitem(pid) {\r\n\ttop.toWorkitem(pid, 'hzp_jy');\r\n}\r\n/**\r\n * 放弃\r\n * @param processid\r\n * @return\r\n */\r\nfunction deserted(processid) {\r\n\tjQuery.itoShowConfirm(\"确定撤回此次申请吗 ? \", {\r\n\t\tconfirmCallback : function(a) {\r\n\t\t\t$.ajax({\r\n\t\t\t\turl : G.baseUrl + \"itownet/hzpjytopinfo.do?method=desertedHzpJyInfo\",\r\n\t\t\t\tdata : {\r\n\t\t\t\t\ton : true,\r\n\t\t\t\t\t\"processid\" : processid\r\n\t\t\t\t},\r\n\t\t\t\ttype : \"POST\",\r\n\t\t\t\tsuccess : function(data) {\r\n\t\t\t\t\tif (data.state) {\r\n\t\t\t\t\t\tjQuery.itoShowInfo(data.msg);\r\n\t\t\t\t\t\tjQuery(\"#search\").click();\r\n\t\t\t\t\t} else {\r\n\t\t\t\t\t\tjQuery.itoShowError(data.msg);\r\n\t\t\t\t\t\tjQuery(\"#search\").click();\r\n\t\t\t\t\t}\r\n\t\t\t\t},\r\n\t\t\t\tbeforeSend : function() {\r\n\t\t\t\t\t$.itoShowLoad(\"正在放弃，请稍后.....\");\r\n\t\t\t\t},\r\n\t\t\t\terror : function() {\r\n\t\t\t\t\t$.itoShowError(\"请求异常,请重新尝试！\");\r\n\t\t\t\t}\r\n\t\t\t});\r\n\t\t}\r\n\t});\r\n}\r\n/**\r\n * 不予受理，企业可以删除\r\n * @param processid\r\n * @return\r\n */\r\nfunction deleteSl(processid) {\r\n\tjQuery.itoShowConfirm(\"确定删除此次申请吗 ? \", {\r\n\t\tconfirmCallback : function(a) {\r\n\t\t\t$.ajax({\r\n\t\t\t\turl : G.baseUrl + \"itownet/hzpj"
+    }
+  ],
+  "token_before": null,
+  "responses": [
+    {
+      "status": 200,
+      "url": "https://jyxt.nmpa.gov.cn:9443/jyxt//itownet/hzpjytopinfo.do?7QBHXKaZ=0Fh3hQGlqWxTJ07rx53IdCOk10rcxIBK0o5DDcm1C2zl6kNY2BO8AjqvkwKp9iM4xBNaFPOIyHkk88UbA8G5OMfp5pu",
+      "post": "on=true&pageSize=15&cname=%E7%B2%BE%E5%8D%8E%E9%9C%9C&ename=&startTime=&endTime=&type=&currtype=jyapply&product_name=&apply_number=&page=1"
+    },
+    {
+      "status": 400,
+      "url": "https://jyxt.nmpa.gov.cn:9443/jyxt/itownet/task.do?method=create_process",
+      "post": "cp_tokenkey=fwAAARroayTKtS3fBW21GUcbnUb0HY1bPdkA1797581643164&pdefid=y-hp3bxqus-gs&cp_username=MADLAG825&cp_place=true&jy_apply_type="
+    }
+  ]
+}

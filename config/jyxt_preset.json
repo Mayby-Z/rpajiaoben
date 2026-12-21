@@ -1,8 +1,8 @@
 {
-  "name": "化妆品注册和备案检验信息管理系统",
+  "name": "国家药监局政务服务门户登录",
   "base_url": "https://jyxt.nmpa.gov.cn:9443",
   "start_url": "https://jyxt.nmpa.gov.cn:9443/jyxt/itownet/menu.do?method=go&path=itownet/hzp_jy/enterprise/hzpEnterpriseApplylist.jsp",
-  "expected_host": "jyxt.nmpa.gov.cn",
+  "expected_host": "https://jyxt.nmpa.gov.cn",
   "iframe_marker": "",
   "logged_in_selector": "",
   "demo_auto_login": false,
@@ -19,6 +19,8 @@
   "browser_channel": "chrome",
   "browser_user_data_dir": "",
   "cdp_connect_timeout_ms": 90000,
+  "auto_accept_debug_consent": true,
+  "real_mouse_click": true,
   "expected_titles": [
     "化妆品注册和备案检验信息管理系统",
     "化妆品注册和备案检验管理信息系统",
@@ -42,7 +44,8 @@
     "search_button": "main",
     "table_row_selector": "main",
     "continue_link": "main",
-    "new_button": "main"
+    "new_button": "main",
+    "total_count_selector": "main"
   },
   "form_adapter": "jyxt_hzp",
   "read_only_fields": [
@@ -60,7 +63,7 @@
     "continue_link": "",
     "new_button": "input[title='化妆品检验申请']",
     "loading_selector": "",
-    "total_count_selector": "",
+    "total_count_selector": "#totalCount",
     "submit_ready_selector": "",
     "submit_button": "",
     "submit_done_selector": "",

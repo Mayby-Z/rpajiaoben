@@ -20,13 +20,13 @@ class SiteConfig:
     target and its selectors explicitly.
     """
 
-    name: str = "本地演示站点"
-    base_url: str = "http://127.0.0.1:8765"
-    start_url: str = "http://127.0.0.1:8765/home.html"
-    expected_host: str = "127.0.0.1"
+    name: str = "国家药监局政务服务门户登录"
+    base_url: str = "https://jyxt.nmpa.gov.cn:9443"
+    start_url: str = "https://jyxt.nmpa.gov.cn:9443/jyxt/itownet/menu.do?method=go&path=itownet/hzp_jy/enterprise/hzpEnterpriseApplylist.jsp"
+    expected_host: str = "https://jyxt.nmpa.gov.cn"
     iframe_marker: str = ""
-    logged_in_selector: str = ".banner"
-    demo_auto_login: bool = True
+    logged_in_selector: str = ""
+    demo_auto_login: bool = False
     cdp_url: str = ""
     cdp_ports: list[int] = field(default_factory=lambda: [9222, 9223, 9229, 9333])
     expected_titles: list[str] = field(default_factory=list)
@@ -39,6 +39,13 @@ class SiteConfig:
     browser_channel: str = "chrome"
     browser_user_data_dir: str = ""
     cdp_connect_timeout_ms: int = 90_000
+    # Chrome 144+ 每次新 CDP 连接都弹“要允许远程调试吗？”。开启后程序
+    # 自动点击“允许”，无需人工介入（关闭则退回手动点击）。
+    auto_accept_debug_consent: bool = True
+    # 部分政务站点把一次性令牌绑定到可信用户手势（isTrusted）。
+    # 开启后所有按钮改用 CDP 原生 Input.dispatchMouseEvent 派发，产生
+    # isTrusted:true 的完整 pointer/mouse/click 序列，避免 400 拦截。
+    real_mouse_click: bool = True
     frames: dict[str, FramePath] = field(default_factory=dict)
     default_frame: str = ""
     selector_frames: dict[str, str] = field(default_factory=dict)

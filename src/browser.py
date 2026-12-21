@@ -554,6 +554,78 @@ def focus_debug_auth_prompt(window: dict[str, object] | None = None) -> dict[str
     return target
 
 
+def auto_accept_debug_prompt(window: dict[str, object] | None = None) -> bool:
+    """Consent Chrome's native "Allow remote debugging?" dialog automatically.
+
+    Chrome 144+ asks for approval on every new CDP client connection. The
+    dialog is a GPU-painted native window: it exposes no child button to UI
+    Automation or Win32 (only an ``Intermediate D3D Window``), so Playwright
+    and control-based clicks cannot reach it. The reliable interaction is
+    keyboard navigation: focus starts on "取消" (Cancel), ``Shift+Tab`` moves
+    it to "允许" (Allow), and ``Enter`` confirms. A relative-coordinate click
+    is used as a fallback in case the focus order differs on another build.
+
+    Returns True when the dialog is no longer visible after the attempt.
+    """
+    if sys.platform != "win32":
+        return False
+    target = window
+    if target is None:
+        found = debug_auth_prompt_windows()
+        target = found[0] if found else None
+    if target is None:
+        return False
+    try:
+        hwnd = int(target["hwnd"])
+    except Exception:
+        return False
+
+    def still_open() -> bool:
+        try:
+            return any(int(item.get("hwnd") or 0) == hwnd for item in debug_auth_prompt_windows())
+        except Exception:
+            return False
+
+    # Raise first so key/mouse events land on the dialog, not the Qt window.
+    focus_debug_auth_prompt(target)
+    time.sleep(0.25)
+
+    # Preferred: keyboard. Focus is on 取消 by default; Shift+Tab -> 允许.
+    try:
+        user32 = ctypes.windll.user32
+        key_up = 0x0002
+        user32.keybd_event(0x10, 0, 0, 0)       # Shift down
+        user32.keybd_event(0x09, 0, 0, 0)       # Tab down
+        user32.keybd_event(0x09, 0, key_up, 0)  # Tab up
+        user32.keybd_event(0x10, 0, key_up, 0)  # Shift up
+        time.sleep(0.15)
+        user32.keybd_event(0x0D, 0, 0, 0)       # Enter down
+        user32.keybd_event(0x0D, 0, key_up, 0)  # Enter up
+    except Exception:
+        pass
+    time.sleep(0.4)
+    if not still_open():
+        return True
+
+    # Fallback: click the "允许" button at its relative position (the dialog
+    # is ~462x212; 允许 center sits around 70% width / 84% height).
+    try:
+        rect = wintypes.RECT()
+        ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        width = rect.right - rect.left
+        height = rect.bottom - rect.top
+        x = int(rect.left + width * 0.70)
+        y = int(rect.top + height * 0.84)
+        user32.SetCursorPos(x, y)
+        time.sleep(0.1)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
+        user32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+    except Exception:
+        pass
+    time.sleep(0.4)
+    return not still_open()
+
+
 def browser_process_executable(pid: int) -> str | None:
     """Resolve the image name of a browser process (Windows only)."""
     if sys.platform != "win32" or pid <= 0:

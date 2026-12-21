@@ -1,44 +1,69 @@
-"""Generate clearly-labelled local demo artifacts.
+"""Generate the local artifacts that the RPA flow uploads to the real site.
 
-The PDF and formula workbook are simulated placeholders. They are generated
-from the selected Excel data and used only by the local demo workflow.
+The manual PDF mirrors the legacy ``GCMS_AddOrderForm.generatePDF`` output:
+a "产品使用说明书" title followed by the product's usage method.
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import inch
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-from reportlab.pdfgen import canvas
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 
 from .models import Bill
 
 
-def generate_manual_pdf(bill: Bill, output_dir: Path) -> Path:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    path = output_dir / f"产品使用说明书_{bill.product_name or '演示产品'}_模拟.pdf"
-    pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
-    pdf = canvas.Canvas(str(path), pagesize=A4)
-    width, height = A4
-    pdf.setFont("STSong-Light", 16)
-    pdf.drawString(72, height - 72, "产品使用说明书（本地演示模拟文件）")
-    pdf.setFont("STSong-Light", 11)
-    lines = [
-        f"产品名称：{bill.product_name}",
-        f"使用方法：{bill.product_used_method or '（待后续数据源补充）'}",
-        f"保存条件：{bill.oem_items[0].storage if bill.oem_items else ''}",
-        "说明：本文件由本地演示流程自动生成，仅用于流程验证，不是真实申报材料。",
+def _register_manual_font() -> str:
+    """Register SimSun like the legacy workflow, with a safe fallback."""
+    candidates = [
+        Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "simsun.ttc",
+        Path("simsun.ttc"),
     ]
-    y = height - 110
-    for line in lines:
-        pdf.drawString(72, y, line[:110])
-        y -= 24
-    pdf.showPage()
-    pdf.save()
+    for font_path in candidates:
+        try:
+            if font_path.exists():
+                pdfmetrics.registerFont(TTFont("SimSun", str(font_path)))
+                return "SimSun"
+        except Exception:
+            continue
+    # Fallback: built-in CID font so PDF generation never blocks the workflow.
+    try:
+        pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+        return "STSong-Light"
+    except Exception:
+        return "Helvetica"
+
+
+def generate_manual_pdf(bill: Bill, output_dir: Path) -> Path:
+    """Generate the same 产品使用说明书 PDF as the legacy workflow."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "说明书.pdf"
+    font_name = _register_manual_font()
+
+    doc = SimpleDocTemplate(str(path), pagesize=letter)
+    styles = getSampleStyleSheet()
+    styles["Normal"].fontName = font_name
+    styles["Title"].fontName = font_name
+
+    title_text = "产品使用说明书"
+    text_content = f"  使用方法：{escape(bill.product_used_method or '')}"
+
+    story = [
+        Paragraph(title_text, style=styles["Title"]),
+        Spacer(1, 0.25 * inch),
+        Paragraph(text_content, style=styles["Normal"]),
+    ]
+    doc.build(story)
     return path
 
 

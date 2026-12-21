@@ -133,7 +133,7 @@ class ReconnectHelperTests(unittest.TestCase):
         self.assertGreaterEqual(focus.call_count, 1)
         joined = "\n".join(logs)
         self.assertIn("已检测到 Chrome 远程调试授权弹窗", joined)
-        self.assertIn("已检测到 Chrome 授权弹窗关闭", joined)
+        self.assertIn("Chrome 授权弹窗已关闭", joined)
 
     def test_live_endpoint_exposes_browser_identity(self) -> None:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

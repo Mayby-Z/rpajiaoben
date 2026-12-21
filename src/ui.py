@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import queue
 import sys
+import threading
+from dataclasses import dataclass, field
 from datetime import datetime
-from http.server import ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from PyQt6.QtCore import Qt, QTimer, QUrl
@@ -31,54 +35,72 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .cli import project_root
 from .config import SiteConfig
 from .excel_loader import load_tasks
 from .models import Task
 from .order_parser import excel_to_order_json, is_order_workbook
 from .runner import AutomationRunner
-from .server import start_local_server
 
 # Preset order shown in the UI and the JSON file each option loads.
 _PRESET_FILES = (
-    ("本地演示配置", "local_demo.json"),
     ("化妆品注册和备案检验信息管理系统", "jyxt_preset.json"),
     ("自定义授权配置", "custom_template.json"),
 )
+
+# Mirror runner._STEPS_PER_TASK so the progress bar stays in sync.
+_STEPS_PER_TASK = 11
+
+
+@dataclass
+class _Health:
+    connected: bool = False
+    generation: int = 0
 
 
 class MainWindow(QMainWindow):
     def __init__(self, project_root: Path) -> None:
         super().__init__()
         self._root = project_root
-        self._webapp_dir = project_root / "webapp"
         self._config_dir = project_root / "config"
         self._screenshot_dir = project_root / "screenshots"
         self._output_dir = project_root / "output"
 
-        self._server: ThreadingHTTPServer | None = None
-        self._base_url: str | None = None
         self._running = False
+        self._step_active = False
+        self._poll_pending = False
+        self._health_pending = False
+        self._health_errors: list[str] = []
 
         # Playwright lives on one dedicated Python thread for the whole app.
         self._runner = AutomationRunner()
         self._runner.start()
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self.poll_runner)
-        self._poll_timer.start(100)
-        self._health_pending = False
+        self._poll_timer.start(300)
         self._health_timer = QTimer(self)
         self._health_timer.timeout.connect(self.request_health)
         self._health_timer.start(15000)
+        # 启动后立即回报一次连接状态，不必等首个 15s 心跳
+        QTimer.singleShot(600, self.request_health)
+
         self._site: SiteConfig | None = None
         self._tasks: list[Task] = []
         self._loaded_excel_path: Path | None = None
-        self._step_active = False
 
         self.setWindowTitle("RPA脚本")
         self.resize(1080, 800)
         self.setMinimumSize(940, 640)
         self._build_ui()
-        self.load_config(self._config_dir / "local_demo.json")
+        self.load_config(self._config_dir / "jyxt_preset.json")
+        # 默认带上随包交付的委托单，打开即可直接点「运行完整流程」
+        default_excel = self._root / "data" / "药监委托单.xls"
+        if default_excel.is_file():
+            self.excel_path.setText(str(default_excel))
+            try:
+                self.load_excel_tasks(default_excel)
+            except Exception as exc:
+                self.append_log(f"默认委托单读取失败：{exc}")
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -175,8 +197,6 @@ class MainWindow(QMainWindow):
         data_layout.addLayout(select_row)
 
         action_row = QHBoxLayout()
-        self.start_site_button = QPushButton("启动本地演示站点")
-        self.start_site_button.clicked.connect(self.start_site)
         self.precheck_button = QPushButton("预检当前配置")
         self.precheck_button.clicked.connect(lambda: self.start_run("precheck"))
         self.reconnect_button = QPushButton("重新连接浏览器")
@@ -193,7 +213,6 @@ class MainWindow(QMainWindow):
         self.output_button = QPushButton("结果目录")
         self.output_button.clicked.connect(lambda: self._open_dir(self._output_dir))
         for button in (
-            self.start_site_button,
             self.precheck_button,
             self.reconnect_button,
             self.run_button,
@@ -215,7 +234,7 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(self.log_view)
 
         warning = QLabel(
-            "默认只连本地演示站点。自定义站点必须是你有授权的非生产测试系统；本程序不登录、不识别验证码。"
+            "默认只连已授权的测试系统。自定义站点必须是你有授权的非生产测试系统；本程序不登录、不识别验证码。"
         )
         warning.setWordWrap(True)
         root_layout.addWidget(warning)
@@ -227,6 +246,240 @@ class MainWindow(QMainWindow):
 
     def append_log(self, message: str) -> None:
         self.log_view.append(message)
+
+    # ------------------------------------------------------------------
+    # Background runner plumbing
+    # ------------------------------------------------------------------
+    def poll_runner(self) -> None:
+        """Drain events emitted by the Playwright runner thread."""
+        if self._poll_pending:
+            return
+        try:
+            events = self._runner.poll()
+        except Exception:
+            return
+        for event in events:
+            kind = event[0] if event else None
+            if kind == "log":
+                self.append_log(str(event[1]))
+            elif kind == "progress":
+                _, current, total, name = event[:4]
+                try:
+                    current = int(current)
+                    total = int(total)
+                except (TypeError, ValueError):
+                    current, total = 0, 100
+                if total and total > 0:
+                    self.progress.setRange(0, total)
+                    self.progress.setValue(min(max(current, 0), total))
+                self.statusBar().showMessage(str(name))
+            elif kind == "health":
+                payload = event[1] if len(event) > 1 else {}
+                try:
+                    self._health_pending = False
+                    if isinstance(payload, dict):
+                        connected = bool(payload.get("connected", False))
+                        generation = int(payload.get("generation", 0) or 0)
+                    else:
+                        connected, generation = False, 0
+                except (TypeError, ValueError):
+                    connected, generation = False, 0
+                self.connection_label.setText(
+                    f"浏览器连接：{'已连接' if connected else '未连接'}"
+                    f"（会话 #{generation}）"
+                )
+                if not connected:
+                    self.statusBar().showMessage("浏览器连接已断开")
+            elif kind in ("step_state", "step_ready"):
+                payload = event[1] if len(event) > 1 else {}
+                self._apply_step_state(payload)
+            elif kind == "finished":
+                payload = event[1] if len(event) > 1 else {}
+                self._running = False
+                self._step_active = False
+                self._set_step_button(False)
+                self._handle_finished(payload)
+            elif kind == "error":
+                message = str(event[1]) if len(event) > 1 else "未知错误"
+                self._health_errors.append(message)
+                self.append_log(f"错误：{message}")
+                QMessageBox.critical(self, "运行错误", message)
+                self._running = False
+                self._step_active = False
+                self._set_step_button(False)
+        if not self._running and not self._step_active:
+            self.progress.setValue(0)
+            self.statusBar().showMessage("就绪")
+
+    def _apply_step_state(self, payload: Any) -> None:
+        """Sync step button, active flag and progress bar from a step event."""
+        if not isinstance(payload, dict):
+            return
+        # step_ready 旧事件不带 active 字段；语义上「一步完成、等待下一步」即进行中。
+        active = bool(payload.get("active", True))
+        self._step_active = active
+        self._set_step_button(active)
+        step = payload.get("step")
+        total = payload.get("total")
+        if isinstance(step, int) and isinstance(total, int) and total > 0:
+            self.progress.setRange(0, total)
+            self.progress.setValue(min(max(step, 0), total))
+
+    def _set_step_button(self, active: bool) -> None:
+        if active:
+            self.step_button.setText("下一步")
+            self.step_button.setToolTip(
+                "分步执行中：当前任务已完成，点击“下一步”继续下一个步骤"
+            )
+        else:
+            self.step_button.setText("分步运行")
+            self.step_button.setToolTip(
+                "分步执行：首次点击执行第 1 步，之后按钮变为“下一步”，每点一次只执行一个步骤"
+            )
+
+    def _handle_finished(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        if payload.get("precheck"):
+            self.append_log("预检完成")
+            QMessageBox.information(self, "预检完成", "站点预检通过")
+            return
+        if payload.get("reconnect"):
+            reused = payload.get("reused", False)
+            self.append_log(f"重新连接完成（复用={reused}）")
+            return
+        if payload.get("step_mode"):
+            self.append_log("分步流程已结束，结果已写入 output/")
+            QMessageBox.information(
+                self,
+                "分步流程结束",
+                f"结果目录：{payload.get('run_dir') or 'output/'}",
+            )
+            return
+        results = payload.get("results") or []
+        run_dir = payload.get("run_dir") or ""
+        self.progress.setValue(100)
+        if results:
+            ok = sum(1 for r in results if r.get("success"))
+            self.append_log(f"完整流程结束：{ok}/{len(results)} 个任务成功")
+            QMessageBox.information(
+                self,
+                "运行完成",
+                f"成功 {ok}/{len(results)} 个任务\n结果目录：{run_dir}",
+            )
+        else:
+            self.append_log("完整流程结束（无结果）")
+        self.statusBar().showMessage(f"运行完成：{run_dir}")
+
+    def request_health(self) -> None:
+        """Fire a read-only health probe on the runner thread."""
+        if self._health_pending:
+            return
+        self._health_pending = True
+        self._health_timer.stop()
+        try:
+            self._runner.submit_health()
+        except Exception as exc:
+            self._health_pending = False
+            self._health_timer.start(15000)
+            self.append_log(f"健康_probe 提交失败：{exc}")
+            return
+        # The runner answers on the same poll cycle we already drain.
+        QTimer.singleShot(250, self._check_health_reply)
+
+    def _check_health_reply(self) -> None:
+        self._health_timer.start(15000)
+
+    def start_run(self, mode: str) -> None:
+        if mode in {"precheck", "reconnect"}:
+            target_site = self._site
+            if target_site is None:
+                QMessageBox.warning(self, "提示", "请先加载站点配置")
+                return
+            self._running = True
+            self.progress.setRange(0, 100)
+            self.progress.setValue(0)
+            self.statusBar().showMessage(f"正在执行：{mode}")
+            self._runner.submit(
+                mode,
+                target_site,
+                None,
+                self._screenshot_dir,
+                self._output_dir,
+            )
+            return
+
+        if mode == "step":
+            tasks = self.selected_tasks()
+            if not tasks:
+                QMessageBox.warning(self, "提示", "请先在 Excel 列表里勾选至少一个任务")
+                return
+            target_site = self._site
+            if target_site is None:
+                QMessageBox.warning(self, "提示", "请先加载站点配置")
+                return
+            if not self._step_active:
+                self._step_active = True
+                # 立即把按钮切成「下一步」，不必等后台第一步事件回传
+                self._set_step_button(True)
+                self._runner.submit(
+                    "step_start",
+                    target_site,
+                    tasks,
+                    self._screenshot_dir,
+                    self._output_dir,
+                )
+            else:
+                self._runner.submit(
+                    "step_next",
+                    target_site,
+                    tasks,
+                    self._screenshot_dir,
+                    self._output_dir,
+                )
+            return
+
+        if mode == "run":
+            tasks = self.selected_tasks()
+            if not tasks:
+                QMessageBox.warning(self, "提示", "请先在 Excel 列表里勾选至少一个任务")
+                return
+            target_site = self._site
+            if target_site is None:
+                QMessageBox.warning(self, "提示", "请先加载站点配置")
+                return
+            if self._running or self._step_active:
+                QMessageBox.information(self, "提示", "当前有正在运行的任务，请等它结束")
+                return
+            self._running = True
+            self.progress.setRange(0, len(tasks) * _STEPS_PER_TASK)
+            self.progress.setValue(0)
+            self.statusBar().showMessage(f"正在运行：{len(tasks)} 个任务")
+            self._runner.submit(
+                "run",
+                target_site,
+                tasks,
+                self._screenshot_dir,
+                self._output_dir,
+            )
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._poll_timer.stop()
+        self._health_timer.stop()
+        try:
+            self._runner.submit("health", None, None, self._screenshot_dir, self._output_dir)
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+    # ------------------------------------------------------------------
+    # Misc
+    # ------------------------------------------------------------------
+    def _open_dir(self, path: Path) -> None:
+        try:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        except AttributeError:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
     def on_preset_changed(self, index: int) -> None:
         if 0 <= index < len(_PRESET_FILES):
@@ -260,6 +513,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "错误", f"加载配置失败：{exc}")
             return
+        self.config_path.setText(str(path))
         self.name_edit.setText(self._site.name)
         self.start_url_edit.setText(self._site.start_url)
         self.host_edit.setText(self._site.expected_host)
@@ -386,266 +640,11 @@ class MainWindow(QMainWindow):
         except ValueError:
             return None
 
-    def start_site(self) -> None:
-        """Only start the local demo site; never touch the configured URLs."""
-        if self._base_url is not None:
-            QMessageBox.information(self, "提示", f"本地站点已运行：{self._base_url}")
-            return
-        try:
-            self._server, _, self._base_url = start_local_server(
-                self._webapp_dir, self._preferred_port()
-            )
-        except Exception as exc:
-            QMessageBox.critical(self, "错误", f"启动本地站点失败：{exc}")
-            return
-        self.append_log(f"本地站点已启动：{self._base_url}（起始URL未改动）")
-
-    def ensure_local_site(self) -> None:
-        """Start the local demo site on demand so a run never hits a dead port."""
-        if self._base_url is not None:
-            return
-        if self._site is None:
-            return
-        host = self._site.expected_host.strip().lower()
-        if host not in {"127.0.0.1", "localhost"}:
-            return
-        preferred = self._preferred_port()
-        try:
-            self._server, _, self._base_url = start_local_server(self._webapp_dir, preferred)
-        except Exception as exc:
-            self.append_log(f"自动启动本地站点失败：{exc}")
-            return
-        self._site.base_url = self._base_url
-        if preferred is not None and not self._base_url.endswith(f":{preferred}"):
-            self._site.start_url = self._rebase_start_url(self._base_url)
-            self.start_url_edit.setText(self._site.start_url)
-            self.append_log(
-                f"端口 {preferred} 已被占用，站点改用 {self._base_url}，起始URL已同步"
-            )
-        self.append_log(f"已自动启动本地站点：{self._base_url}")
-
-    def _rebase_start_url(self, base_url: str) -> str:
-        """Point the start URL at the port the local server actually bound."""
-        if self._site is None:
-            return ""
-        raw = self.start_url_edit.text().strip() or self._site.start_url
-        parsed = urlparse(raw)
-        path = parsed.path or "/list.html"
-        query = f"?{parsed.query}" if parsed.query else ""
-        return f"{base_url}{path}{query}"
-
-    def start_run(self, mode: str) -> None:
-        if self._running:
-            QMessageBox.information(self, "提示", "任务正在运行，请稍候")
-            return
-        if self._site is None:
-            QMessageBox.warning(self, "提示", "请先加载站点配置")
-            return
-        self.ensure_local_site()
-        self._site.name = self.name_edit.text().strip()
-        self._site.start_url = self.start_url_edit.text().strip()
-        self._site.expected_host = self.host_edit.text().strip()
-
-        # "step" is one toggle button: first click starts step 1, later clicks
-        # advance exactly one stage at a time.
-        actual_mode = mode
-        if mode == "step":
-            actual_mode = "step_next" if self._step_active else "step_start"
-
-        excel_raw = self.excel_path.text().strip()
-        excel_path = Path(excel_raw) if excel_raw else None
-        selected: list[Task] | None = None
-        if actual_mode in {"run", "step_start"}:
-            if excel_path is None or not excel_path.is_file():
-                QMessageBox.warning(self, "提示", "请先选择有效的 Excel 文件")
-                return
-            if self._loaded_excel_path != excel_path or not self._tasks:
-                self.load_excel_tasks(excel_path)
-            selected = self.selected_tasks()
-            if not selected:
-                QMessageBox.warning(self, "提示", "请至少勾选一个产品")
-                return
-
-        if actual_mode not in {"step_next"}:
-            self.log_view.clear()
-            self.progress.setValue(0)
-        if actual_mode == "run" and self._step_active:
-            # Full run intentionally replaces any unfinished step session.
-            self._step_active = False
-            self.step_button.setText("分步运行")
-        elif actual_mode in {"precheck", "reconnect"} and self._step_active:
-            self._step_active = False
-            self.step_button.setText("分步运行")
-
-        self._running = True
-        self.run_button.setEnabled(False)
-        self.precheck_button.setEnabled(False)
-        self.reconnect_button.setEnabled(False)
-        self.step_button.setEnabled(False)
-        if not self.connection_label.text().startswith("浏览器连接：已连接"):
-            self.connection_label.setText("浏览器连接：正在连接 / 等待 Chrome 授权…")
-            self.connection_label.setStyleSheet("color: #b54708; padding: 0 8px;")
-        if actual_mode == "reconnect":
-            self.statusBar().showMessage("正在检查浏览器连接…")
-        elif actual_mode == "precheck":
-            self.statusBar().showMessage("正在预检当前配置…")
-        elif actual_mode == "run":
-            self.statusBar().showMessage("正在执行流程…")
-        elif actual_mode == "step_start":
-            self.statusBar().showMessage("正在开始分步执行…")
-        else:
-            self.statusBar().showMessage("正在执行下一步…")
-
-        self._runner.submit(
-            actual_mode,
-            self._site,
-            selected,
-            self._screenshot_dir,
-            self._output_dir,
-        )
-
-    def request_health(self) -> None:
-        """Ask the Playwright thread for a read-only connection health probe."""
-        if self._running or self._health_pending or self._site is None:
-            return
-        self._health_pending = True
-        self._runner.submit_health()
-
-    def update_connection_status(self, payload: object) -> None:
-        if not isinstance(payload, dict):
-            return
-        connected = bool(payload.get("connected"))
-        generation = int(payload.get("generation") or 0)
-        if connected:
-            text = f"浏览器连接：已连接（会话 #{generation}）" if generation else "浏览器连接：已连接"
-            color = "#1a7f37"
-        elif generation:
-            text = "浏览器连接：已断开（下次运行会自动重连）"
-            color = "#b54708"
-        else:
-            text = "浏览器连接：未连接"
-            color = "#666666"
-        self.connection_label.setText(text)
-        self.connection_label.setStyleSheet(f"color: {color}; padding: 0 8px;")
-
-    def poll_runner(self) -> None:
-        for event in self._runner.poll():
-            kind = event[0]
-            if kind == "log":
-                self.append_log(str(event[1]))
-            elif kind == "progress":
-                self.on_progress(int(event[1]), int(event[2]), str(event[3]))
-            elif kind == "health":
-                self._health_pending = False
-                self.update_connection_status(event[1])
-            elif kind == "step_state":
-                self.on_step_state(event[1])
-            elif kind == "step_ready":
-                self.on_step_ready(event[1])
-            elif kind == "finished":
-                self.on_finished(event[1])
-            elif kind == "error":
-                self.on_error(str(event[1]))
-
-    def on_progress(self, current: int, total: int, name: str) -> None:
-        self.progress.setRange(0, total)
-        self.progress.setValue(current)
-        self.statusBar().showMessage(f"{current}/{total}：{name}")
-
-    def _set_step_active(self, active: bool) -> None:
-        self._step_active = bool(active)
-        self.step_button.setText("下一步" if self._step_active else "分步运行")
-
-    def on_step_state(self, payload: object) -> None:
-        if isinstance(payload, dict):
-            self._set_step_active(bool(payload.get("active")))
-
-    def on_step_ready(self, payload: object) -> None:
-        self._running = False
-        self.run_button.setEnabled(True)
-        self.precheck_button.setEnabled(True)
-        self.reconnect_button.setEnabled(True)
-        self.step_button.setEnabled(True)
-        if not isinstance(payload, dict):
-            return
-        self._set_step_active(bool(payload.get("active", True)))
-        if payload.get("next_task"):
-            message = (
-                f"任务 {payload.get('task_index', 0)}/{payload.get('task_total', 0)} 已完成，"
-                "点击“下一步”开始下一个任务"
-            )
-        else:
-            message = (
-                f"分步：第 {payload.get('step', 0)}/{payload.get('total', 0)} 步已完成"
-                f"（{payload.get('name', '')}），点击“下一步”继续"
-            )
-        self.statusBar().showMessage(message)
-        QTimer.singleShot(0, self.request_health)
-
-    def on_finished(self, payload: object) -> None:
-        self._running = False
-        self.run_button.setEnabled(True)
-        self.precheck_button.setEnabled(True)
-        self.reconnect_button.setEnabled(True)
-        self.step_button.setEnabled(True)
-        self._set_step_active(False)
-        QTimer.singleShot(0, self.request_health)
-        if isinstance(payload, dict) and payload.get("reconnect"):
-            if payload.get("reused"):
-                self.append_log("当前浏览器连接正常，已复用现有会话（无需重新授权）")
-                self.statusBar().showMessage("浏览器连接正常")
-            else:
-                self.append_log("浏览器连接已重新建立，现在可以点击“运行完整流程”")
-                self.statusBar().showMessage("浏览器已重新连接")
-        elif isinstance(payload, dict) and "results" in payload:
-            results = payload["results"]
-            success = sum(1 for item in results if item.get("success"))
-            run_dir = payload.get("run_dir", "")
-            self.append_log(f"全部结束：成功 {success} / {len(results)}")
-            self.append_log(f"本次输出目录：{run_dir}")
-            self.statusBar().showMessage("流程结束")
-            is_step_mode = bool(payload.get("step_mode"))
-            QMessageBox.information(
-                self,
-                "分步执行完成" if is_step_mode else "完成",
-                f"成功 {success} / {len(results)}\n本次输出：{run_dir}",
-            )
-        else:
-            self.append_log("预检通过")
-            self.statusBar().showMessage("预检通过")
-            QMessageBox.information(self, "预检", "当前配置预检通过")
-
-    def on_error(self, message: str) -> None:
-        self._running = False
-        self.run_button.setEnabled(True)
-        self.precheck_button.setEnabled(True)
-        self.reconnect_button.setEnabled(True)
-        self.step_button.setEnabled(True)
-        self._set_step_active(False)
-        self.append_log(f"错误：{message}")
-        self.statusBar().showMessage("失败")
-        QMessageBox.critical(self, "错误", message)
-
-    @staticmethod
-    def _open_dir(path: Path) -> None:
-        path.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
-
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        self._health_timer.stop()
-        self._poll_timer.stop()
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-        super().closeEvent(event)
-
 
 def main() -> int:
     app = QApplication(sys.argv)
-    if getattr(sys, "frozen", False):
-        project_root = Path(sys.executable).resolve().parent
-    else:
-        project_root = Path(__file__).resolve().parent.parent
-    window = MainWindow(project_root)
+    # PyInstaller onefile 会解压到 _MEIxxxxx 临时目录，__file__ 不能当项目根目录；
+    # 必须用 exe 所在目录（dist/）才能读到随包交付的 config/ 与 data/。
+    window = MainWindow(project_root())
     window.show()
     return app.exec()

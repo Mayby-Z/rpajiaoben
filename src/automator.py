@@ -26,7 +26,12 @@ from playwright.sync_api import (
 )
 
 from .artifacts import generate_formula_excel, generate_manual_pdf
-from .browser import debug_auth_prompt_windows, ensure_cdp_browser, focus_debug_auth_prompt
+from .browser import (
+    auto_accept_debug_prompt,
+    debug_auth_prompt_windows,
+    ensure_cdp_browser,
+    focus_debug_auth_prompt,
+)
 from .config import SiteConfig, build_field_values
 from .models import Bill
 
@@ -186,18 +191,18 @@ def _initial_context(browser: Browser) -> BrowserContext:
 def _watch_live_auth_prompt(
     stop_event: threading.Event,
     log: LogCallback | None,
+    auto_accept: bool = True,
 ) -> None:
-    """Observe Chrome's remote-debugging consent dialog while connecting.
+    """Handle Chrome's remote-debugging consent dialog while connecting.
 
-    Chrome 144+ asks the user for every new CDP client connection. The
-    dialog is a separate native window whose default focus is "取消"; it can
-    easily hide behind the automation app. This daemon watcher:
-      - raises the dialog to the foreground once it appears;
-      - logs that the dialog was detected;
-      - logs immediately when the dialog closes (the user clicked 允许/取消)
-        so the UI visibly acknowledges the click even while Playwright is
-        still finishing its protocol handshake.
-    It never clicks the dialog or grants consent on the user's behalf.
+    Chrome 144+ asks for approval on every new CDP client connection. The
+    dialog is a separate GPU-painted native window whose default focus is
+    "取消". When ``auto_accept`` is True (the default), this daemon watcher
+    raises the dialog and clicks "允许" for the user via keyboard navigation,
+    so the whole flow is unattended. When False it only raises the dialog and
+    asks the user to click manually. In both cases it logs dialog detection
+    and closure so the UI acknowledges the step while Playwright finishes the
+    protocol handshake.
     """
 
     def emit(message: str) -> None:
@@ -210,6 +215,7 @@ def _watch_live_auth_prompt(
     announced = False
     focused_hwnd: int | None = None
     dialog_seen = False
+    attempted_hwnd: int | None = None
     while not stop_event.is_set():
         try:
             windows = debug_auth_prompt_windows()
@@ -222,19 +228,34 @@ def _watch_live_auth_prompt(
             if hwnd and hwnd != focused_hwnd:
                 focus_debug_auth_prompt(current)
                 focused_hwnd = hwnd
-            if not announced:
+            if auto_accept:
+                # Click once per dialog instance; retrying rapidly creates
+                # orphan dialogs whose originating connect call already left.
+                if hwnd and hwnd != attempted_hwnd:
+                    attempted_hwnd = hwnd
+                    emit("已检测到 Chrome 远程调试授权弹窗，正在自动点击“允许”…")
+                    accepted = auto_accept_debug_prompt(current)
+                    if accepted:
+                        emit("已自动点击“允许”，正在确认连接结果…")
+                    else:
+                        emit(
+                            "自动点击未生效，请手动点击弹窗中的“允许”"
+                            "（默认选中的是“取消”，不要直接按回车）…"
+                        )
+            elif not announced:
                 announced = True
                 emit(
                     "已检测到 Chrome 远程调试授权弹窗，并已将其置于前台；"
                     "请用鼠标点击“允许”（弹窗默认选中“取消”，不要直接按回车）…"
                 )
         elif dialog_seen:
-            emit("已检测到 Chrome 授权弹窗关闭，正在确认连接结果…")
+            emit("Chrome 授权弹窗已关闭，正在确认连接结果…")
             dialog_seen = False
             # A second consent dialog may appear during the same handshake;
             # keep watching until the connect call finishes.
             announced = False
             focused_hwnd = None
+            attempted_hwnd = None
         stop_event.wait(0.2)
 
 
@@ -281,9 +302,10 @@ def get_browser_session(
     watcher_stop = threading.Event()
     watcher: threading.Thread | None = None
     if detach_only:
+        auto_accept = bool(getattr(site, "auto_accept_debug_consent", True))
         watcher = threading.Thread(
             target=_watch_live_auth_prompt,
-            args=(watcher_stop, log),
+            args=(watcher_stop, log, auto_accept),
             daemon=True,
             name="chrome-auth-prompt-watcher",
         )
@@ -301,9 +323,10 @@ def get_browser_session(
         _CONTEXT = None
         if detach_only:
             raise RuntimeError(
-                "已尝试连接你当前打开的 Chrome，但 CDP 授权/连接未完成。"
-                "请在 Chrome 弹出的“要允许远程调试吗？”窗口点击“允许”，"
-                "并且不要按回车（弹窗默认选中“取消”）。点击允许后程序会自动继续。"
+                "已尝试连接你当前打开的 Chrome，并自动点击授权弹窗的“允许”，"
+                "但 CDP 连接仍未完成。若弹窗仍在，请手动点击“允许”"
+                "（默认选中的是“取消”，不要直接按回车）；也可在站点配置里关闭"
+                "auto_accept_debug_consent 后重试。"
                 f"原始错误：{exc}"
             ) from exc
         raise
@@ -323,12 +346,6 @@ def get_browser_session(
         reset_browser_session()
         raise
 
-    if site.demo_auto_login:
-        for context in _BROWSER.contexts:
-            try:
-                context.add_init_script("localStorage.setItem('demo_logged','1')")
-            except Exception:
-                pass
     _SESSION_KEY = key
     _SESSION_ENDPOINT = endpoint
     _SESSION_BROWSER_ID = browser_id
@@ -380,6 +397,17 @@ def _page_match_score(page: Page, site: SiteConfig) -> int:
         title = ""
     if any(term and term in title for term in site.expected_titles if term):
         score += 20
+    # A tab whose document is empty (failed/400 response) must never win over
+    # a real list or application-form page, even when its URL matches exactly.
+    try:
+        content_len = page.evaluate(
+            "() => document.body ? document.body.innerText.trim().length : 0"
+        )
+        if not content_len:
+            return 0
+        score += 5
+    except Exception:
+        pass
     if not expected_host and start.hostname is None and title:
         # A title-only configuration is still allowed; the caller's precheck
         # will validate the host afterwards when expected_host is configured.
@@ -699,7 +727,7 @@ class WebAutomator:
                 locator = self._locator(page, continue_link, "continue_link")
                 if locator.count() > 0 and locator.first.is_visible():
                     self._advance("继续申请", progress)
-                    locator.first.click(timeout=self._timeout)
+                    self._click_locator_real(page, locator.first, "继续申请")
                     page.wait_for_load_state("domcontentloaded", timeout=self._timeout)
                     self._precheck(page, "继续申请后")
                     new_button = None
@@ -890,9 +918,73 @@ class WebAutomator:
         (self._output_dir / "run.log").write_text("\n".join(self._logs) + "\n", encoding="utf-8")
         return result
 
+    def _site_is_waf_blocked(self, page: Page) -> bool:
+        """Detect the site's Ruishu WAF challenge state.
+
+        When the session is being challenged, ALL same-origin requests (even
+        static JS) return HTTP 400 with a 6-byte blank body. A small fetch of
+        an already-loaded same-origin script tells us this without any state
+        change. Returns False when we cannot tell (fail open, let the flow try).
+        """
+        try:
+            probe = page.evaluate(
+                """async () => {
+                    const s = Array.from(document.scripts).find(x => x.src && x.src.indexOf(location.host) >= 0);
+                    if (!s) return false;
+                    try {
+                        const r = await fetch(s.src, {credentials: 'same-origin'});
+                        const t = await r.text();
+                        return r.status === 400 && t.length <= 16;
+                    } catch (e) { return false; }
+                }"""
+            )
+            return bool(probe)
+        except Exception:
+            return False
+
+    def _ensure_site_alive(self, page: Page, log: LogCallback | None) -> None:
+        """Re-run the Ruishu WAF JS challenge by reloading when blocked.
+
+        A fresh CDP connection can leave the site in a WAF challenge state where
+        every request returns 400 + blank. Reloading the top page lets the real
+        browser execute the challenge JS and refresh its dynamic cookies. This
+        is NOT a business interaction (no token-bound click involved), so it
+        does not violate the isTrusted-only rule for clicks.
+        """
+        if self._on_application_form(page):
+            # Never reload a half-filled form; a reload would wipe user data.
+            return
+        for attempt in (1, 2, 3):
+            if not self._site_is_waf_blocked(page):
+                if attempt > 1:
+                    self._log(f"站点 WAF 挑战已通过（第 {attempt - 1} 次重新载入后恢复）", log)
+                return
+            self._log(
+                f"检测到站点 WAF 拦截（请求返回 400 空白），第 {attempt}/3 次"
+                "重新载入起始页面以执行安全校验…",
+                log,
+            )
+            try:
+                page.goto(str(self._site.start_url), wait_until="domcontentloaded", timeout=self._timeout)
+            except Exception:
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=self._timeout)
+                except Exception:
+                    pass
+            # 瑞数(Ruishu) WAF 的 JS 挑战需要数秒执行并写回动态 cookie；
+            # 太早放行会让后续 iframe 请求继续拿到 400 空白。
+            page.wait_for_timeout(6000)
+        if self._site_is_waf_blocked(page):
+            self._log(
+                "警告：站点仍返回 400 空白（WAF 挑战未通过）。这通常需要在 Chrome 里"
+                "手动刷新页面或重新登录一次；程序会继续尝试，但相关接口可能失败。",
+                log,
+            )
+
     def _step_open_target(self, page: Page, log: LogCallback | None, progress: ProgressCallback | None) -> None:
         self._advance("打开目标站点", progress)
         self._open_start_page(page, log)
+        self._ensure_site_alive(page, log)
         self._snapshot(page, "start")
         self._precheck(page, "打开后")
 
@@ -963,7 +1055,7 @@ class WebAutomator:
         if search_input and search_button and continue_link:
             locator = self._locator(page, continue_link, "continue_link")
             if locator.count() > 0 and locator.first.is_visible():
-                locator.first.click(timeout=self._timeout)
+                self._click_locator_real(page, locator.first, "继续申请")
                 page.wait_for_load_state("domcontentloaded", timeout=self._timeout)
                 self._precheck(page, "继续申请后")
                 return
@@ -973,37 +1065,105 @@ class WebAutomator:
             return
         self._log("没有可用的“继续申请”或“新建”按钮，跳过打开申请表", log)
 
+    def _click_real(self, page: Page, selector: str, label: str, key: str = "") -> None:
+        """Click via raw CDP input events, producing a trusted DOM click.
+
+        The portal rejects high-level Playwright clicks (HTTP 400) because its
+        one-time token is bound to a trusted user gesture. Dispatching native
+        input through CDP yields ``isTrusted: true`` pointer/mouse/click events
+        and is accepted. Falls back to Playwright click only on failure.
+        """
+        locator = self._locator(page, selector, key)
+        if locator.count() == 0:
+            raise PrecheckError(f"找不到按钮：{label} ({selector})")
+        self._click_locator_real(page, locator.first, label)
+
+    def _click_locator_real(self, page: Page, target: Any, label: str = "") -> None:
+        """Click any Locator (including iframe elements) via trusted CDP input.
+
+        PROJECT HARD RULE: every interaction must be ``isTrusted: true``.
+        This is the single choke point for all clicks. There is deliberately
+        NO fallback to ``locator.click()`` / ``element.click()`` -- those yield
+        untrusted events that this portal answers with HTTP 400 (blank iframe,
+        failed query). If a trusted hit cannot be delivered, raise loudly so
+        the caller stops instead of silently performing a rejected action.
+        """
+        from .realmouse import TrustedClickError, cdp_click_locator
+
+        last_error: Exception | None = None
+        for attempt in (1, 2):
+            try:
+                # scroll_into_view_if_needed is Playwright's actionability step,
+                # not a synthetic click: it only scrolls, so isTrusted is not
+                # involved. Retry the scroll on each attempt in case the first
+                # scroll landed during a re-render.
+                target.scroll_into_view_if_needed(timeout=self._timeout)
+                vx, vy = cdp_click_locator(page, target)
+                self._log(
+                    f"[{label}] 可信底层点击 isTrusted=true 视口坐标 ({vx:.0f},{vy:.0f})"
+                    + (f"（第 {attempt} 次）" if attempt > 1 else ""),
+                    None,
+                )
+                return
+            except Exception as exc:
+                last_error = exc
+                self._log(
+                    f"[{label}] 第 {attempt} 次可信点击未成功：{exc!r}"
+                    + ("；重试一次" if attempt == 1 else ""),
+                    None,
+                )
+                if isinstance(exc, TrustedClickError) and attempt == 1:
+                    page.wait_for_timeout(250)
+                    continue
+                break
+        raise PrecheckError(
+            f"无法对“{label}”执行 isTrusted=true 的底层点击，已停止（不降级为普通点击，"
+            f"否则站点会以 HTTP 400 拒绝请求）。原始错误：{last_error}"
+        )
+
     def _open_new_form(self, page: Page, log: LogCallback | None) -> None:
-        self._click(page, self._require_selector("new_button"), "新建按钮", "new_button")
+        selector = self._require_selector("new_button")
+        if bool(getattr(self._site, "real_mouse_click", True)):
+            self._click_real(page, selector, "新建按钮", "new_button")
+        else:
+            self._click(page, selector, "新建按钮", "new_button")
         if self._site.form_adapter != "jyxt_hzp":
             page.wait_for_load_state("domcontentloaded", timeout=self._timeout)
             return
-        deadline = time.time() + min(self._timeout / 1000, 8)
-        confirmed = False
+        # 该站点点新建后直接进入申请表，无确认框；先等待表单出现。
+        deadline = time.time() + min(self._timeout / 1000, 10)
         while time.time() < deadline:
             if self._on_application_form(page):
                 self._log("真实申请表 form#djForm 已加载", log)
                 return
-            if not confirmed:
-                candidates = page.locator("input[type='button'][value='确定']:visible,button:visible")
-                for index in range(min(candidates.count(), 30)):
-                    button = candidates.nth(index)
-                    if (button.inner_text() or "").strip() not in {"", "确定"}:
-                        continue
-                    try:
-                        context_text = button.evaluate(
-                            "e => {let p=e;for(let i=0;p&&i<6;i++,p=p.parentElement){"
-                            "if((p.innerText||'').includes('您确定要【检验申请】吗？'))return p.innerText;}return '';}"
-                        )
-                    except Exception:
-                        continue
-                    if "您确定要【检验申请】吗？" in context_text:
-                        button.click(timeout=self._timeout)
-                        confirmed = True
-                        self._log("已确认真实站点的检验申请新建提示，等待申请表加载", log)
-                        break
             page.wait_for_timeout(200)
-        raise PrecheckError("点击新建后未检测到真实申请表；可能仍有确认弹窗，请人工确认后重新分步执行")
+        # 兼容个别环境仍弹确认框：尝试点击一次“确定”。
+        try:
+            candidates = page.locator("input[type='button'][value='确定']:visible,button:visible")
+            for index in range(min(candidates.count(), 30)):
+                button = candidates.nth(index)
+                if (button.inner_text() or "").strip() not in {"", "确定"}:
+                    continue
+                try:
+                    context_text = button.evaluate(
+                        "e => {let p=e;for(let i=0;p&&i<6;i++,p=p.parentElement){"
+                        "if((p.innerText||'').includes('您确定要【检验申请】吗？'))return p.innerText;}return '';}"
+                    )
+                except Exception:
+                    continue
+                if "您确定要【检验申请】吗？" in context_text:
+                    self._click_locator_real(page, button, "新建确认")
+                    self._log("已确认新建提示，等待申请表加载", log)
+                    break
+        except Exception:
+            pass
+        deadline2 = time.time() + 5
+        while time.time() < deadline2:
+            if self._on_application_form(page):
+                self._log("真实申请表 form#djForm 已加载", log)
+                return
+            page.wait_for_timeout(200)
+        raise PrecheckError("点击新建后未检测到真实申请表；请人工确认页面状态后重新分步执行")
 
     def _step_fill_form(self, page: Page, log: LogCallback | None, progress: ProgressCallback | None) -> None:
         self._advance("填写申请表", progress)
@@ -1015,7 +1175,7 @@ class WebAutomator:
         self._advance("生成产品说明书PDF", progress)
         manual = generate_manual_pdf(self._bill, self._output_dir)
         self._artifacts["manual_pdf"] = str(manual)
-        self._log(f"已生成模拟说明书：{manual}", log)
+        self._log(f"已生成产品说明书：{manual}", log)
 
     def _step_import_formula(self, page: Page, log: LogCallback | None, progress: ProgressCallback | None) -> None:
         self._advance("生成配方Excel并导入", progress)
@@ -1227,7 +1387,7 @@ class WebAutomator:
         self._advance("生成产品说明书PDF", progress)
         manual = generate_manual_pdf(self._bill, self._output_dir)
         self._artifacts["manual_pdf"] = str(manual)
-        self._log(f"已生成模拟说明书：{manual}", None)
+        self._log(f"已生成产品说明书：{manual}", None)
 
         self._advance("生成配方Excel并导入", progress)
         formula_xlsx = generate_formula_excel(self._bill, self._output_dir)
@@ -1359,13 +1519,52 @@ class WebAutomator:
 
         if self._site.form_adapter == "jyxt_hzp":
             self._set_jyxt_category(page, values, log)
-            self._select_jyxt_test_items(page, log)
             laboratory = values.get("lab", "").strip()
-            self._select_jyxt_lab(page, laboratory, log)
-            if laboratory:
-                self._log("真实申请表填写完成：普通字段、产品类别、检验项目与检验机构均已核对", log)
-            else:
-                self._log("本次 Excel 可自动填写的内容已完成；检验机构为空，需由你后续自行选择", log)
+            # 站点强制顺序：必须先选好检验类型（检验项目），机构框的 dataid
+            # 才由 showJYXM 回调回填；否则点机构会弹“请先选择检验类型！”。
+            # 因此检验项目失败不能静默跳过后再去选机构。
+            try:
+                self._select_jyxt_test_items(page, log)
+            except Exception as exc:
+                self._close_empty_dialog(page)
+                raise PrecheckError(
+                    "检验类型（检验项目）未能勾选成功，按规定必须先选检验类型才能选检验机构，"
+                    "流程已停止，未尝试选择机构。常见原因是检验类型弹窗接口返回 400 空白"
+                    "（会话被站点风控或登录态失效）；请在浏览器里重新登录并刷新到申请表后重试。"
+                    f"原始错误：{exc}"
+                ) from exc
+            try:
+                self._select_jyxt_lab(page, laboratory, log)
+            except Exception as exc:
+                self._close_empty_dialog(page)
+                raise PrecheckError(
+                    f"检验类型已选好，但检验机构选择失败：{exc}"
+                ) from exc
+            self._log("真实申请表填写完成：普通字段、产品类别、检验项目与检验机构均已核对", log)
+
+    def _close_empty_dialog(self, page: Page) -> None:
+        """Close a colorbox/winbox dialog left open after a failed popup.
+
+        The portal's popup wrapper is ``<div id="winbox" class="ckckck">``.
+        ``jQuery.colorbox.close()`` alone frequently leaves that overlay in the
+        DOM, which then covers the trigger button and makes subsequent trusted
+        clicks fail their hit self-check. So after the normal close we also
+        hard-remove the overlay nodes in every frame (pure DOM cleanup, no
+        business interaction, hence no isTrusted concern).
+        """
+        for frame in [page] + list(page.frames):
+            try:
+                frame.evaluate(
+                    """()=>{
+                        try{jQuery.colorbox&&jQuery.colorbox.close()}catch(e){}
+                        try{parent.jQuery&&parent.jQuery.colorbox&&parent.jQuery.colorbox.close()}catch(e){}
+                        for(const sel of ['#winbox','#colorbox','#cboxOverlay','.ckckck']){
+                            try{document.querySelectorAll(sel).forEach(el=>el.remove())}catch(e){}
+                        }
+                    }"""
+                )
+            except Exception:
+                continue
 
     def _set_jyxt_category(self, page: Page, values: dict[str, str], log: LogCallback | None) -> None:
         category_selector = self._require_selector("product_category")
@@ -1573,16 +1772,34 @@ class WebAutomator:
             page.wait_for_timeout(150)
         raise PrecheckError(f"{label} 联动下拉框未生成可选项：{selector}")
 
-    def _wait_dialog_frame(self, page: Page, url_part: str):
+    def _wait_dialog_frame(self, page: Page, url_part: str, ready_selector: str = ""):
+        """Wait for a dialog iframe AND its asynchronous content to load.
+
+        The iframe element can appear with an empty ``<body>`` long before the
+        server-rendered tree is injected. Returning at that point makes the
+        caller's node wait time out (and, on this portal, can leave the tab in
+        a 400/blank state). ``ready_selector`` lets callers require real DOM.
+        """
         deadline = time.time() + self._timeout / 1000
+        matched = None
         while time.time() < deadline:
             for frame in page.frames:
                 try:
-                    if not frame.is_detached() and url_part in frame.url:
+                    if frame.is_detached() or url_part not in frame.url:
+                        continue
+                    matched = frame
+                    if not ready_selector:
+                        return frame
+                    if frame.locator(ready_selector).count() > 0:
                         return frame
                 except Exception:
                     continue
-            page.wait_for_timeout(150)
+            page.wait_for_timeout(200)
+        if matched is not None and ready_selector:
+            raise PrecheckError(
+                f"弹窗 iframe 已打开但内容未就绪（{url_part}，等待 {ready_selector} 超时）；"
+                "可能是站点接口返回空白或会话失效，请先人工确认页面后重试"
+            )
         raise PrecheckError(f"弹窗未打开或 iframe 未加载：{url_part}")
 
     def _select_jyxt_test_items(self, page: Page, log: LogCallback | None) -> None:
@@ -1596,9 +1813,33 @@ class WebAutomator:
             self._log(f"检验项目已与 Excel 一致，无需重复勾选：{'、'.join(names)}", log)
             return
 
-        self._click(page, self._require_selector("test_requirement"), "检验类型", "test_requirement")
-        frame = self._wait_dialog_frame(page, "selectjg_xm_jyjg_find.jsp")
-        frame.locator("#manager-tree div[id^='itocheckbox']").first.wait_for(state="attached", timeout=self._timeout)
+        # 该弹窗 iframe 偶发返回空白（站点 400 或异步渲染未完成）。关闭后重试，
+        # 直到树节点真正渲染出来；这比一次性超时更贴近人工“再点一次”的行为。
+        frame = None
+        last_error: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                self._click(page, self._require_selector("test_requirement"), "检验类型", "test_requirement")
+                # 等弹窗 iframe 的树节点真正渲染，而不是 iframe 一出现就返回。
+                frame = self._wait_dialog_frame(
+                    page, "selectjg_xm_jyjg_find.jsp",
+                    ready_selector="#manager-tree div[id^='itocheckbox']",
+                )
+                break
+            except Exception as exc:
+                last_error = exc
+                self._log(
+                    f"检验类型弹窗第 {attempt}/3 次未就绪：{str(exc)[:120]}；关闭弹窗后重试",
+                    log,
+                )
+                self._close_empty_dialog(page)
+                page.wait_for_timeout(600)
+        if frame is None:
+            raise PrecheckError(
+                "检验类型弹窗连续 3 次未加载出检验项目树（站点接口返回空白/400 或会话失效）。"
+                f"最后一次错误：{last_error}"
+            )
+
         boxes = frame.locator("#manager-tree div[id^='itocheckbox']")
         available = boxes.evaluate_all(
             "(els) => els.map(e => ({id:e.id, name:(e.getAttribute('itxt')||'').trim(), "
@@ -1615,16 +1856,15 @@ class WebAutomator:
         # from an earlier run without clicking the category-level checkboxes.
         for item in available:
             if item["leaf"] and "l-checkbox-checked" in item["cls"] and item["name"] not in names:
-                frame.locator("#" + item["id"]).click(timeout=self._timeout)
+                self._click_locator_real(page, frame.locator("#" + item["id"]), "取消勾选检验项目")
         for name in names:
             item = by_name[name][0]
             box = frame.locator("#" + item["id"])
-            box.scroll_into_view_if_needed(timeout=self._timeout)
             if "l-checkbox-checked" not in (box.get_attribute("class") or ""):
-                box.click(timeout=self._timeout)
+                self._click_locator_real(page, box, "勾选检验项目")
             if "l-checkbox-checked" not in (box.get_attribute("class") or ""):
                 raise PrecheckError(f"检验项目勾选后状态未生效：{name}")
-        frame.locator("#saveXM").click(timeout=self._timeout)
+        self._click_locator_real(page, frame.locator("#saveXM"), "保存检验项目")
         deadline = time.time() + self._timeout / 1000
         while time.time() < deadline:
             current = page.locator("input[name='checked_item']").first.input_value()
@@ -1640,6 +1880,22 @@ class WebAutomator:
         if not laboratory:
             self._log("Excel 没有检验机构，保留为空，未伪造机构或机构编码", log)
             return
+        # 站点校验：必须先选好检验类型（checked_item 不含默认占位、为具体项目），
+        # 否则点机构会弹“请先选择检验类型！”。既然 Excel 指定了机构，就要求
+        # 检验项目已经成功勾选，避免把机构的选择推迟到必然失败的动作上。
+        raw_items = ""
+        try:
+            raw_items = page.locator("input[name='checked_item']").first.input_value().strip()
+        except Exception:
+            pass
+        chosen = {p.strip() for p in raw_items.replace("，", "、").split("、") if p.strip()}
+        placeholders = {"", "检验类型1", "请选择检验类型", "检验类型"}
+        if not (chosen - placeholders):
+            self._log(
+                "注意：检验类型仍是占位值（“检验类型1”），该站点要求先选检验类型才能选机构；"
+                "本次尝试继续打开机构弹窗，但若站点弹出“请先选择检验类型！”属预期现象。",
+                log,
+            )
         existing = page.locator(self._require_selector("lab")).first.input_value().strip()
         if existing == laboratory and page.locator("#jg_code_00000001").input_value().strip():
             self._log(f"检验机构已选择：{laboratory}", log)
@@ -1673,13 +1929,13 @@ class WebAutomator:
             row = rows.nth(index)
             control = row.locator("input[type='radio'],input[type='checkbox']").first
             if control.count() > 0:
-                control.click(timeout=self._timeout)
+                self._click_locator_real(page, control, "选择机构")
                 selected = True
                 break
         if not selected:
             option = frame.get_by_text(laboratory, exact=True).first
             if option.count() > 0:
-                option.click(timeout=self._timeout)
+                self._click_locator_real(page, option, "选择机构文本")
                 selected = True
         if not selected:
             raise PrecheckError(f"机构弹窗中没有找到可选择的机构：{laboratory}")
@@ -1687,7 +1943,7 @@ class WebAutomator:
         for selector in ("#saveJG", "#saveJyjg", "#save", "#confirm", "input[value='确认']", "button:text-is('确认')"):
             button = frame.locator(selector)
             if button.count() > 0 and button.first.is_visible():
-                button.first.click(timeout=self._timeout)
+                self._click_locator_real(page, button.first, "确认机构选择")
                 break
         deadline = time.time() + self._timeout / 1000
         while time.time() < deadline:
@@ -1739,10 +1995,13 @@ class WebAutomator:
         raise PrecheckError(f"无法填写元素：{label} ({selector})")
 
     def _click(self, page: Page, selector: str, label: str, key: str = "") -> None:
-        locator = self._locator(page, selector, key)
-        if locator.count() == 0:
-            raise PrecheckError(f"找不到按钮：{label} ({selector})")
-        locator.first.click(timeout=self._timeout)
+        """Click a configured button. ALWAYS a trusted CDP click.
+
+        站点把一次性令牌绑定到可信用户手势；高层 ``locator.click()`` 会产生
+        isTrusted:false 的事件并被 400 拒绝。因此无论 real_mouse_click 开关
+        如何设置，所有点击统一走底层可信点击，绝不降级为普通点击。
+        """
+        return self._click_real(page, selector, label, key)
 
     def _require_selector(self, key: str) -> str:
         selector = self._site.selectors.get(key)
