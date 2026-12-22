@@ -44,6 +44,27 @@ class TestItem:
 
 
 @dataclass
+class FormulaRow:
+    """One ingredient row parsed from an uploaded 配方表 (标准 NMPA 配方表)."""
+
+    cname: str = ""         # 标准中文名称
+    inci: str = ""          # INCI名称
+    content: str = ""       # 原料含量(%)
+    compound_per: str = ""  # 原料中成分含量(%)
+    actual_per: str = ""    # 实际成分含量(%)
+    purpose: str = ""       # 主要使用目的
+    remark: str = ""        # 备注
+
+
+@dataclass
+class FormulaSheet:
+    """One formula parsed from one sheet of the uploaded 配方表 (sheet 名 = 配方名称)."""
+
+    name: str = ""
+    rows: list[FormulaRow] = field(default_factory=list)
+
+
+@dataclass
 class Attachment:
     """Local attachment reference; no upload is performed."""
 
@@ -74,6 +95,9 @@ class Bill:
     apply_date: str = ""
     oem_items: list[OemItem] = field(default_factory=list)
     formula_items: list[FormulaItem] = field(default_factory=list)
+    # 通过 GUI「配方文件」区域拖入并识别的配方表（一个 sheet = 一个配方），
+    # 用于 step_fill 时自动填写【编辑配方】弹窗；与委托数据里的 formula_items 互不影响。
+    formula_sheets: list[FormulaSheet] = field(default_factory=list)
     test_items: list[TestItem] = field(default_factory=list)
     attachments: list[Attachment] = field(default_factory=list)
 

@@ -600,7 +600,6 @@ class WebAutomator:
         log: LogCallback | None = None,
         progress: ProgressCallback | None = None,
     ) -> AutomationResult:
-        self._screenshot_dir.mkdir(parents=True, exist_ok=True)
         self._output_dir.mkdir(parents=True, exist_ok=True)
         result = AutomationResult(success=False)
         self._submitted = False
@@ -831,7 +830,6 @@ class WebAutomator:
         execute any page action; the first action happens when the runner asks
         for step 1.
         """
-        self._screenshot_dir.mkdir(parents=True, exist_ok=True)
         self._output_dir.mkdir(parents=True, exist_ok=True)
         self._submitted = False
         self._export_file = ""
@@ -1549,8 +1547,13 @@ class WebAutomator:
         ``jQuery.colorbox.close()`` alone frequently leaves that overlay in the
         DOM, which then covers the trigger button and makes subsequent trusted
         clicks fail their hit self-check. So after the normal close we also
-        hard-remove the overlay nodes in every frame (pure DOM cleanup, no
-        business interaction, hence no isTrusted concern).
+        hard-remove the winbox overlay nodes in every frame (pure DOM cleanup,
+        no business interaction, hence no isTrusted concern).
+
+        Never hard-remove ``#colorbox`` / ``#cboxOverlay``: the site's colorbox
+        plugin creates those nodes at script load and keeps references to them
+        in its closure. Removing them makes every later ``$.colorbox()`` call
+        (e.g. the attachment-upload dialog) silently do nothing.
         """
         for frame in [page] + list(page.frames):
             try:
@@ -1558,7 +1561,7 @@ class WebAutomator:
                     """()=>{
                         try{jQuery.colorbox&&jQuery.colorbox.close()}catch(e){}
                         try{parent.jQuery&&parent.jQuery.colorbox&&parent.jQuery.colorbox.close()}catch(e){}
-                        for(const sel of ['#winbox','#colorbox','#cboxOverlay','.ckckck']){
+                        for(const sel of ['#winbox','.ckckck']){
                             try{document.querySelectorAll(sel).forEach(el=>el.remove())}catch(e){}
                         }
                     }"""
@@ -2048,6 +2051,8 @@ class WebAutomator:
                 pass
 
     def _snapshot(self, page: Page, name: str) -> None:
+        """截图功能已关闭：不再生成截图目录和图片。"""
+        return
         path = self._screenshot_dir / f"{self._step:02d}_{name}.png"
         try:
             page.screenshot(path=str(path), full_page=True, timeout=5000)

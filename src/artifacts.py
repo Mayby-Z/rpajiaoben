@@ -12,9 +12,9 @@ from xml.sax.saxutils import escape
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.lib.units import inch
+from reportlab.lib.pagesizes import A4, letter
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import cm, inch
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
@@ -62,6 +62,59 @@ def generate_manual_pdf(bill: Bill, output_dir: Path) -> Path:
         Paragraph(title_text, style=styles["Title"]),
         Spacer(1, 0.25 * inch),
         Paragraph(text_content, style=styles["Normal"]),
+    ]
+    doc.build(story)
+    return path
+
+
+def _register_usage_font() -> str:
+    """Register an embedded Chinese font (YaHei like the sample), with fallbacks."""
+    fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    candidates = [
+        (fonts_dir / "msyh.ttc", "MSYH", 0),
+        (fonts_dir / "simhei.ttf", "SimHei", None),
+        (fonts_dir / "simsun.ttc", "SimSun", 0),
+    ]
+    for font_path, name, index in candidates:
+        try:
+            if font_path.exists():
+                if index is None:
+                    pdfmetrics.registerFont(TTFont(name, str(font_path)))
+                else:
+                    pdfmetrics.registerFont(TTFont(name, str(font_path), subfontIndex=index))
+                return name
+        except Exception:
+            continue
+    try:
+        pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+        return "STSong-Light"
+    except Exception:
+        return "Helvetica"
+
+
+def generate_usage_pdf(bill: Bill, output_dir: Path) -> Path:
+    """生成 使用方法.pdf：仅保留使用方法段落（不再输出注意事项）。
+
+    排版与用户样例一致：无标题、纯文本段落，嵌入中文字体保证任意设备可读。
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / "使用方法.pdf"
+    font_name = _register_usage_font()
+    content = (bill.product_used_method or "").strip()
+
+    doc = SimpleDocTemplate(
+        str(path),
+        pagesize=A4,
+        leftMargin=2.2 * cm,
+        rightMargin=2.2 * cm,
+        topMargin=2.5 * cm,
+        bottomMargin=2.5 * cm,
+    )
+    style = ParagraphStyle(
+        "UsageCN", fontName=font_name, fontSize=12, leading=22, spaceAfter=10
+    )
+    story = [
+        Paragraph(f"使用方法：{escape(content)}", style),
     ]
     doc.build(story)
     return path

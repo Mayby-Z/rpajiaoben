@@ -12,6 +12,7 @@ import ctypes
 import json
 import locale
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -36,26 +37,73 @@ _RELATIVE_PATHS = (
 )
 
 _BROWSER_PROCESS_NAMES = ("chrome.exe", "msedge.exe", "360se.exe", "360chrome.exe")
+# (显示名, 进程名, 通道, 常见安装路径)
 _BROWSER_PRIORITY = (
-    ("Google Chrome", "chrome.exe", [
+    ("Google Chrome", "chrome.exe", "chrome", [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     ]),
-    ("Microsoft Edge", "msedge.exe", [
+    ("Microsoft Edge", "msedge.exe", "msedge", [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ]),
-    ("360安全浏览器", "360se.exe", [
+    ("360安全浏览器", "360se.exe", "360se", [
         r"C:\Program Files (x86)\360\360se6\Application\360se.exe",
         r"C:\Program Files\360\360se6\Application\360se.exe",
         r"C:\Program Files (x86)\360\360se9\Application\360se.exe",
         r"C:\Program Files\360\360se9\Application\360se.exe",
     ]),
-    ("360极速浏览器", "360chrome.exe", [
+    ("360极速浏览器", "360chrome.exe", "360chrome", [
         r"C:\Program Files (x86)\360\360Chrome\Chrome\Application\360chrome.exe",
         r"C:\Program Files\360\360Chrome\Chrome\Application\360chrome.exe",
     ]),
 )
+_CHANNEL_ALIASES = {
+    "": "auto",
+    "auto": "auto",
+    "any": "auto",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "google-chrome": "chrome",
+    "chrome-stable": "chrome",
+    "msedge": "msedge",
+    "edge": "msedge",
+    "chromium": "chromium",
+    "playwright": "chromium",
+}
+_CHANNEL_PROCESS_NAMES = {
+    "chrome": ("chrome.exe",),
+    "msedge": ("msedge.exe",),
+    "360se": ("360se.exe",),
+    "360chrome": ("360chrome.exe",),
+}
+
+
+def _site_channel(site: object | None) -> str:
+    """规范化配置里的浏览器通道；未指定时默认按 Google Chrome 处理。"""
+    if site is None:
+        return "auto"
+    raw = str(getattr(site, "browser_channel", "chrome") or "chrome").strip().lower()
+    return _CHANNEL_ALIASES.get(raw, raw or "auto")
+
+
+def _chrome_install_paths() -> list[str]:
+    """Google Chrome 常见安装位置，含用户级 Bin 安装（中小企业常见）。"""
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    paths = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ]
+    if local_appdata:
+        root = Path(local_appdata) / "Google" / "Chrome"
+        paths.extend(
+            [
+                str(root / "Application" / "chrome.exe"),
+                str(root / "Bin" / "chrome.exe"),
+                str(root / "Bin" / "chrome_proxy.exe"),
+            ]
+        )
+    return paths
 
 
 def _candidate_bases() -> list[Path]:
@@ -314,12 +362,13 @@ def _cdp_endpoint_pids(endpoint: str) -> list[int]:
     return pids
 
 
-def _is_real_browser(endpoint: str) -> bool:
+def _is_real_browser(endpoint: str, site: object | None = None) -> bool:
     """Reject CDP endpoints served by embedded/electron shells.
 
     Electron apps expose a CDP port too, but their window is often minimized or
     occluded, so rendering is paused: screenshots hang and navigations never
-    settle. Only reuse endpoints that belong to a real Chromium browser.
+    settle. Only reuse endpoints that belong to a real Chromium browser; when
+    channel is ``chrome``, Edge/360 endpoints are rejected too.
     """
     payload = _probe_cdp_ready(endpoint)
     if payload is None:
@@ -328,11 +377,20 @@ def _is_real_browser(endpoint: str) -> bool:
     browser = str(payload.get("Browser", ""))
     if "Electron" in agent or "Electron" in browser:
         return False
-    return browser.startswith(("Chrome/", "Chromium/", "Edg/", "HeadlessChrome/"))
+    if not browser.startswith(("Chrome/", "Chromium/", "Edg/", "HeadlessChrome/")):
+        return False
+    channel = _site_channel(site)
+    if channel == "chrome":
+        if browser.startswith(("Edg/", "HeadlessChrome/")) or "Edg/" in agent:
+            return False
+    elif channel == "msedge":
+        if browser.startswith("Chrome/") and "Edg/" not in browser:
+            return False
+    return True
 
 
 def _probe_cdp(endpoint: str, site: object) -> dict[str, object] | None:
-    if not _is_real_browser(endpoint):
+    if not _is_real_browser(endpoint, site):
         return None
     try:
         with urllib.request.urlopen(endpoint + "/json/list", timeout=1.2) as response:
@@ -347,11 +405,14 @@ def _probe_cdp(endpoint: str, site: object) -> dict[str, object] | None:
     return None
 
 
-def chrome_process_count() -> int:
+def chrome_process_count(site: object | None = None) -> int:
+    """统计目标浏览器进程数；指定通道（如 chrome）时不把 Edge/360 算进来。"""
     if sys.platform != "win32":
         return 0
+    channel = _site_channel(site)
+    names = _CHANNEL_PROCESS_NAMES.get(channel, ("chrome.exe",))
     count = 0
-    for name in _BROWSER_PROCESS_NAMES:
+    for name in names:
         try:
             result = subprocess.run(
                 ["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"],
@@ -441,12 +502,14 @@ def matched_browser_windows(site: object) -> list[dict[str, object]]:
         title_hit = any(term and term in title for term in terms)
         host_hit = bool(expected_host and expected_host in title)
         if title_hit or host_hit:
+            pid = _window_pid(int(hwnd))
             matches.append(
                 {
                     "hwnd": int(hwnd),
                     "title": title,
-                    "pid": _window_pid(int(hwnd)),
+                    "pid": pid,
                     "class": class_name,
+                    "process": browser_process_executable(pid) if pid else None,
                 }
             )
         return True
@@ -658,6 +721,20 @@ def browser_process_executable(pid: int) -> str | None:
     return None
 
 
+def _window_matches_channel(window: dict[str, object], site: object | None) -> bool:
+    """窗口所属进程是否属于配置的浏览器通道（如 chrome 只认 chrome.exe）。"""
+    channel = _site_channel(site)
+    if channel == "auto":
+        return True
+    exe_name = str(window.get("process") or "")
+    if not exe_name and window.get("pid"):
+        exe_name = str(browser_process_executable(int(window["pid"])) or "")
+    allowed = _CHANNEL_PROCESS_NAMES.get(channel)
+    if allowed is None:  # chromium 在任务管理器里也叫 chrome.exe
+        allowed = ("chrome.exe",)
+    return Path(exe_name).name.lower() in allowed
+
+
 def detect_existing_site(site: object) -> dict[str, object]:
     """Detect the configured site, title/process first, CDP second.
 
@@ -665,18 +742,24 @@ def detect_existing_site(site: object) -> dict[str, object]:
       1. Probe a matching CDP endpoint — attach directly, no relaunch.
       2. Enumerate visible browser windows; match by configured title/name/host.
       3. If neither, report nothing found.
+
+    ``browser_channel`` 为 chrome 时，Edge/360 窗口和调试端口都不算匹配，
+    避免把用户开着的 Edge 误当成可复用浏览器或自动启动目标。
     """
-    running = chrome_process_count()
+    running = chrome_process_count(site)
     window_titles = chrome_window_titles()
     terms = _title_terms(site)
 
-    matched_windows = matched_browser_windows(site)
+    all_matched_windows = matched_browser_windows(site)
+    matched_windows = [w for w in all_matched_windows if _window_matches_channel(w, site)]
     matched_titles = [str(item["title"]) for item in matched_windows]
     matched_pids = {int(item["pid"]) for item in matched_windows if item.get("pid")}
     # The matched window is the plain user Chrome launch; the dedicated debug
     # Chrome is a separate instance, so do not profile-match it as "same".
     matched_plain_pids = {
-        int(item["pid"]) for item in matched_windows if not _process_user_data_dir(int(item["pid"]))
+        int(item["pid"])
+        for item in matched_windows
+        if item.get("pid") and not _process_user_data_dir(int(item["pid"]))
     }
     endpoint_profile_by_endpoint: dict[str, str | None] = {}
 
@@ -691,7 +774,7 @@ def detect_existing_site(site: object) -> dict[str, object]:
             # The browser may still be alive with its target tab closed. Keep
             # the first reachable real browser as a fallback so the caller can
             # attach and create a fresh tab instead of spawning a duplicate.
-            if reachable_endpoint is None and _is_real_browser(endpoint):
+            if reachable_endpoint is None and _is_real_browser(endpoint, site):
                 reachable_endpoint = endpoint
             continue
         endpoint_pids = set(_cdp_endpoint_pids(endpoint))
@@ -760,7 +843,9 @@ def detect_existing_site(site: object) -> dict[str, object]:
             "title": str(window["title"]),
             "hwnd": window.get("hwnd"),
             "pid": window.get("pid"),
-            "process": browser_process_executable(int(window["pid"])) if window.get("pid") else None,
+            "process": window.get("process") or (
+                browser_process_executable(int(window["pid"])) if window.get("pid") else None
+            ),
             "chrome_processes": running,
             "window_titles": matched_titles[:3],
             "detail": (
@@ -803,41 +888,58 @@ def _registry_browser_path(exe_name: str) -> str | None:
     return None
 
 
-def find_browser_candidates() -> list[tuple[str, str]]:
-    """Return installed browsers in priority order without duplicates."""
+def find_browser_candidates(site: object | None = None) -> list[tuple[str, str]]:
+    """Return installed browsers in priority order without duplicates.
+
+    传入 ``site`` 且 ``browser_channel`` 为 chrome 时，只返回 Google Chrome：
+    不会把 Edge / 360 当作自动启动回退，也绝不启动非 Chrome 浏览器。
+    不传 ``site`` 时保持旧行为（按优先级列出全部已安装浏览器）。
+    """
+    channel = _site_channel(site)
     found: list[tuple[str, str]] = []
     seen: set[str] = set()
+
+    def _add(name: str, candidate: str) -> None:
+        key = str(Path(candidate)).lower()
+        if key not in seen and Path(candidate).is_file():
+            seen.add(key)
+            found.append((name, candidate))
+
     if sys.platform == "win32":
-        for name, exe_name, candidates in _BROWSER_PRIORITY:
+        for name, exe_name, entry_channel, candidates in _BROWSER_PRIORITY:
+            if channel not in ("auto", entry_channel):
+                continue
             paths: list[str] = []
             registry_path = _registry_browser_path(exe_name)
             if registry_path:
                 paths.append(registry_path)
+            if entry_channel == "chrome":
+                paths.extend(_chrome_install_paths())
             paths.extend(candidates)
-            local_appdata = os.environ.get("LOCALAPPDATA")
-            if local_appdata and exe_name == "chrome.exe":
-                paths.append(str(Path(local_appdata) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+            if entry_channel == "chrome":
+                which = shutil.which("chrome.exe")
+                if which:
+                    paths.append(which)
             for candidate in paths:
-                key = candidate.lower()
-                if key not in seen and Path(candidate).is_file():
-                    seen.add(key)
-                    found.append((name, candidate))
+                if Path(candidate).is_file():
+                    _add(name, candidate)
                     break
-    chromium = find_chromium_executable()
-    if chromium and chromium.lower() not in seen:
-        found.append(("Playwright Chromium", chromium))
+    if channel in ("auto", "chromium"):
+        chromium = find_chromium_executable()
+        if chromium:
+            _add("Playwright Chromium", chromium)
     return found
 
 
-def find_browser_executable() -> tuple[str, str] | None:
-    """Return ``(browser_name, exe_path)`` with real browsers first."""
-    candidates = find_browser_candidates()
+def find_browser_executable(site: object | None = None) -> tuple[str, str] | None:
+    """Return ``(browser_name, exe_path)``; pass ``site`` to honor channel."""
+    candidates = find_browser_candidates(site)
     return candidates[0] if candidates else None
 
 
-def find_chrome_executable() -> str | None:
+def find_chrome_executable(site: object | None = None) -> str | None:
     """Backward-compatible alias returning only the executable path."""
-    found = find_browser_executable()
+    found = find_browser_executable(site)
     return found[1] if found else None
 
 
@@ -882,19 +984,32 @@ def pick_cdp_port(site: object) -> int:
 _AUTO_BROWSER_PROC: subprocess.Popen | None = None
 
 
-def _resolve_matched_executable(window: dict[str, object]) -> tuple[str, str] | None:
-    """Map a matched window back to a (browser name, executable) pair."""
+def _resolve_matched_executable(
+    window: dict[str, object], site: object | None = None
+) -> tuple[str, str] | None:
+    """Map a matched window back to a (browser name, executable) pair.
+
+    只在窗口进程符合配置通道时返回；chrome 通道下 Edge 窗口直接返回 None，
+    防止自动启动被"带偏"成 Edge。
+    """
     pid = window.get("pid")
     exe_name = window.get("process") or (browser_process_executable(int(pid)) if pid else None)
-    if exe_name:
-        for name, actual, paths in _BROWSER_PRIORITY:
-            if actual.lower() == exe_name.lower():
-                for path in paths:
-                    if Path(path).is_file():
-                        return name, path
-                registry = _registry_browser_path(actual)
-                if registry:
-                    return name, registry
+    if not exe_name:
+        return None
+    channel = _site_channel(site)
+    for name, actual, entry_channel, paths in _BROWSER_PRIORITY:
+        if channel != "auto" and entry_channel != channel:
+            continue
+        if actual.lower() == str(exe_name).lower():
+            candidates = list(paths)
+            if entry_channel == "chrome":
+                candidates = _chrome_install_paths() + candidates
+            for path in candidates:
+                if Path(path).is_file():
+                    return name, path
+            registry = _registry_browser_path(actual)
+            if registry:
+                return name, registry
     return None
 
 
@@ -1009,14 +1124,30 @@ def ensure_cdp_browser(site: object) -> dict[str, object]:
     if not bool(getattr(site, "auto_start_browser", True)):
         raise RuntimeError(str(detection.get("detail", "未找到已开启 CDP 的浏览器")))
 
-    candidates = find_browser_candidates()
+    channel = _site_channel(site)
+    candidates = find_browser_candidates(site)
     matched_pid = detection.get("pid") if detection.get("method") == "window_title" else None
-    matched_profile = _process_user_data_dir(int(matched_pid)) if matched_pid else None
+    matched_exe = str(detection.get("process") or "") if matched_pid else ""
+    # 仅当匹配窗口本身就是目标通道的进程时，才复用它的 profile；
+    # 否则（例如 Edge 窗口）会把 Edge 的配置目录误传给 Chrome。
+    if matched_pid and (
+        channel == "auto"
+        or Path(matched_exe).name.lower() in _CHANNEL_PROCESS_NAMES.get(channel, ("chrome.exe",))
+    ):
+        matched_profile = _process_user_data_dir(int(matched_pid))
+    else:
+        matched_profile = None
     if detection.get("method") in {"window_title", "cdp"}:
-        preferred = _resolve_matched_executable(detection)
+        preferred = _resolve_matched_executable(detection, site)
         if preferred is not None:
             candidates = [preferred] + [c for c in candidates if c[1] != preferred[1]]
     if not candidates:
+        if channel == "chrome":
+            raise RuntimeError(
+                "找不到 Google Chrome（chrome.exe）。自动启动只允许使用谷歌浏览器，"
+                "请安装 Google Chrome 或检查 browser_channel / chrome_user_data_dir 配置；"
+                "不会回退到 Edge 或其他浏览器。"
+            )
         raise RuntimeError("找不到 Google Chrome / Microsoft Edge / 360 安全浏览器 / Chromium")
     port = pick_cdp_port(site)
     stable_profile = str(getattr(site, "chrome_user_data_dir", "") or "").strip()
@@ -1054,7 +1185,7 @@ def ensure_cdp_browser(site: object) -> dict[str, object]:
                 continue
             for _ in range(32):
                 time.sleep(0.25)
-                if _is_real_browser(endpoint):
+                if _is_real_browser(endpoint, site):
                     return {
                         "endpoint": endpoint,
                         "browser_id": _cdp_endpoint_identity(endpoint),

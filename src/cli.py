@@ -29,11 +29,17 @@ def project_root() -> Path:
 
 def _parse(argv: list[str]) -> dict[str, Any]:
     root = project_root()
+    # 默认数据源：优先新版批量导入模板（一行一个产品，按行数循环填写）
+    default_excel = root / "data" / "委托数据导入模板.xlsx"
+    if not default_excel.is_file():
+        default_excel = root / "data" / "药监委托单.xls"
     options: dict[str, Any] = {
-        "config": root / "config" / "jyxt_preset.json",
-        "excel": root / "data" / "药监委托单.xls",
+        # 默认使用写死在代码里的内置配置，不再需要配置文件；显式 --config 才读文件。
+        "config": None,
+        "excel": default_excel,
         "until": STEP_FILL_FORM,
         "task_index": 0,
+        "task_index_explicit": False,
         "log": root / "output" / "cli_step_run.log",
         # 默认走纯裸 CDP 通道：站点的瑞数 WAF 会检测 Playwright 的
         # connect_over_cdp 附着并拦截整个会话（HTTP 400 空白）。
@@ -57,6 +63,8 @@ def _parse(argv: list[str]) -> dict[str, Any]:
                 continue
             key = arg.lstrip("-").replace("-", "_")
             options[key] = int(value) if key in {"until", "task_index"} else Path(value)
+            if key == "task_index":
+                options["task_index_explicit"] = True
             i += 1 if eq_value is not None else 2
         else:
             i += 1
@@ -86,18 +94,21 @@ def run_steps(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
-    config_path: Path = opts["config"]
+    config_path: Path | None = opts["config"]
     excel_path: Path = opts["excel"]
-    log(f"配置：{config_path}")
+    if config_path is None:
+        log("配置：内置默认配置（无需配置文件）")
+    else:
+        log(f"配置：{config_path}")
     log(f"数据源：{excel_path}")
-    if not config_path.is_file():
+    if config_path is not None and not config_path.is_file():
         log(f"错误：配置文件不存在 {config_path}")
         return 2
     if not excel_path.is_file():
         log(f"错误：Excel 不存在 {excel_path}")
         return 2
 
-    site = SiteConfig.load(config_path)
+    site = SiteConfig.builtin_default() if config_path is None else SiteConfig.load(config_path)
     log(f"站点：{site.name}；CDP 原生点击 = {getattr(site, 'real_mouse_click', True)}")
     tasks = load_tasks(excel_path)
     if not tasks:
@@ -107,48 +118,76 @@ def run_steps(argv: list[str] | None = None) -> int:
     if idx >= len(tasks):
         log(f"错误：任务序号 {idx} 超出范围（共 {len(tasks)} 个）")
         return 2
-    task = tasks[idx]
-    log(f"任务 {idx + 1}/{len(tasks)}：{task.task_id} / {task.bill.product_name}")
+    # 显式 --task-index 只执行该行；默认按 Excel 行数循环全部任务，
+    # 每行把申请表重新填写一遍（当前流程只填写、不提交）。
+    if opts.get("task_index_explicit"):
+        selected = [(idx, tasks[idx])]
+    else:
+        selected = list(enumerate(tasks))
+    log(f"待执行：{len(selected)}/{len(tasks)} 行（每行填写一遍申请表，不提交）")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    shot_dir = root / "screenshots" / f"cli_{stamp}" / f"{idx + 1:03d}_{task.task_id}"
-    out_dir = root / "output" / f"cli_{stamp}" / f"{idx + 1:03d}_{task.task_id}"
-    shot_dir.mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     until = max(1, min(int(opts["until"]), 11))
     if opts.get("raw", True):
         # 纯裸 CDP 通道（默认）：不注入 Playwright utility world，瑞数 WAF 放行。
         from .rawrunner import run_raw_steps
 
         log("连接模式：纯裸 CDP（不附着 Playwright，所有点击 isTrusted=true）")
-        result = run_raw_steps(site, task.bill, out_dir, shot_dir, until)
-        lines.extend(result.get("logs", []))
-        try:
-            log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        except Exception:
-            pass
-        summary = {
-            "mode": "cli_raw_cdp",
-            "until_step": until,
-            "success": result.get("success"),
-            "error": result.get("error", ""),
-            "output_dir": str(out_dir),
-            "logs": lines,
-        }
-        (out_dir / "cli_summary.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        if result.get("success"):
-            log(f"完成：已分步执行到第 {until} 步，未继续后续流程")
-            log(f"输出目录：{out_dir}")
+        # 登录门禁：未登录则等待人工登录跳转目标列表页后再进入业务步骤。
+        from . import login_gate
+
+        login_gate.ensure_logged_in(site, log=log)
+        overall_ok = True
+        for pos, (task_no, task) in enumerate(selected, start=1):
+            log(f"[{pos}/{len(selected)}] 任务 {task_no + 1}/{len(tasks)}：{task.task_id} / {task.bill.product_name}")
+            out_dir = root / "output" / f"cli_{stamp}" / f"{task_no + 1:03d}_{task.task_id}"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            # 已关闭截图：不再创建 screenshots 目录
+            result = run_raw_steps(site, task.bill, out_dir, until=until)
+            lines.extend(result.get("logs", []))
+            try:
+                log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+            summary = {
+                "mode": "cli_raw_cdp",
+                "until_step": until,
+                "task_index": task_no,
+                "task_id": task.task_id,
+                "success": result.get("success"),
+                "error": result.get("error", ""),
+                "output_dir": str(out_dir),
+                "logs": result.get("logs", []),
+            }
+            (out_dir / "cli_summary.json").write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            if result.get("success"):
+                log(f"[{pos}/{len(selected)}] 完成：已执行到第 {until} 步（填完申请表，不提交）")
+            else:
+                overall_ok = False
+                log(f"[{pos}/{len(selected)}] 执行失败：{result.get('error')}")
+                (out_dir / "cli_error.json").write_text(
+                    json.dumps(
+                        {"error": result.get("error"), "logs": result.get("logs", [])},
+                        ensure_ascii=False, indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                log("后续行已跳过")
+                break
+        if overall_ok:
+            log(f"全部完成：{len(selected)} 行数据各填写一遍，输出目录 output/cli_{stamp}/")
             return 0
-        log(f"执行失败：{result.get('error')}")
-        (out_dir / "cli_error.json").write_text(
-            json.dumps({"error": result.get("error"), "logs": lines}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
         return 1
+
+    # 旧 Playwright 调试通道（--playwright）：保持原有单任务分步行为。
+    task = tasks[idx]
+    log(f"任务 {idx + 1}/{len(tasks)}：{task.task_id} / {task.bill.product_name}")
+    out_dir = root / "output" / f"cli_{stamp}" / f"{idx + 1:03d}_{task.task_id}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # 已关闭截图：沿用原构造函数签名，但不再创建 screenshots 目录
+    shot_dir = root / "screenshots" / f"cli_{stamp}" / f"{idx + 1:03d}_{task.task_id}"
 
     auto = WebAutomator(site, task.bill, shot_dir, out_dir)
     try:
